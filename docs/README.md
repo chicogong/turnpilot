@@ -5,6 +5,7 @@ Start with the [English](../README.md) or [中文](../README.zh-CN.md) README fo
 | Topic | Document |
 | --- | --- |
 | Components, ownership, and causal contract | [Architecture](architecture.md) |
+| Zero-dependency Pipecat & LiveKit host adapters | [Host adapters](adapters.md) |
 | Provisional endpoint gate and event format | [Standalone action replay](standalone-action-replay.md) |
 | Paced audio-file, local streaming ASR, and shared policy comparison | [File diagnostic](file-run.md) |
 | Optional local audio worker | [Local audio runtime](local-audio-runtime.md) |
