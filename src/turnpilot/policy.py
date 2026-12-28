@@ -10,6 +10,7 @@ from turnpilot.models import (
     Decision,
     DirectiveKind,
     HostState,
+    NoiseVetoSignal,
     SemanticSignal,
     TranscriptSignal,
 )
@@ -34,6 +35,8 @@ class PolicyConfig:
     backchannel_probability: float = 0.8
     allow_partial_semantic_commit: bool = True
     partial_semantic_hold_extension_ms: int | None = None
+    noise_veto_wait_ms: int = 200
+    require_noise_veto_wait: bool = False
 
     def __post_init__(self) -> None:
         if not 0 <= self.min_pause_ms <= self.baseline_pause_ms <= self.max_pause_ms:
@@ -64,6 +67,8 @@ class PolicyConfig:
             self.partial_semantic_hold_extension_ms < 0
         ):
             raise ValueError("partial semantic hold extension must be non-negative")
+        if self.noise_veto_wait_ms < 0:
+            raise ValueError("noise_veto_wait_ms must be non-negative")
 
 
 class TurnPolicy:
@@ -78,9 +83,24 @@ class TurnPolicy:
         acoustic: AcousticSignal,
         transcript: TranscriptSignal | None = None,
         semantic: SemanticSignal | None = None,
+        *,
+        noise_veto: NoiseVetoSignal | None = None,
+        await_noise_veto: bool = False,
     ) -> Decision:
-        def result(kind: DirectiveKind, reason: str, *, used_semantic: bool = False) -> Decision:
-            return self._result(host, kind, reason, used_semantic=used_semantic)
+        def result(
+            kind: DirectiveKind,
+            reason: str,
+            *,
+            used_semantic: bool = False,
+            clear_transcript: bool = False,
+        ) -> Decision:
+            return self._result(
+                host,
+                kind,
+                reason,
+                used_semantic=used_semantic,
+                clear_transcript=clear_transcript,
+            )
 
         if not host.session_active:
             return result(DirectiveKind.NO_ACTION, "session_inactive")
@@ -103,6 +123,10 @@ class TurnPolicy:
             or semantic.received_at_ms < transcript.available_at_ms
         ):
             semantic = None
+        if noise_veto is not None and (
+            noise_veto.ref != host.ref or noise_veto.received_at_ms > host.now_ms
+        ):
+            noise_veto = None
 
         if host.assistant_speaking:
             if acoustic.echo_likely or not acoustic.speech_active or not acoustic.near_end_speech:
@@ -130,8 +154,25 @@ class TurnPolicy:
                 return result(DirectiveKind.NUDGE_USER, "question_wait_timeout")
             return result(DirectiveKind.NO_ACTION, "no_pending_user_turn")
 
+        if noise_veto is not None and noise_veto.is_background_noise:
+            return result(
+                DirectiveKind.IGNORE_USER_TURN,
+                "svad_background_noise_veto",
+                clear_transcript=True,
+            )
+
         if pause < self.config.min_pause_ms:
             return result(DirectiveKind.WAIT, "minimum_pause")
+
+        # Bounded async SVAD wait: if ASR final arrived first, wait up to noise_veto_wait_ms
+        if (
+            (await_noise_veto or self.config.require_noise_veto_wait)
+            and noise_veto is None
+            and transcript is not None
+            and transcript.is_final
+            and host.now_ms - transcript.available_at_ms < self.config.noise_veto_wait_ms
+        ):
+            return result(DirectiveKind.WAIT, "await_svad_noise_veto")
 
         used_semantic = semantic is not None
         if semantic is not None:
@@ -165,6 +206,7 @@ class TurnPolicy:
         reason: str,
         *,
         used_semantic: bool = False,
+        clear_transcript: bool = False,
     ) -> Decision:
         return Decision(
             ref=host.ref,
@@ -173,6 +215,7 @@ class TurnPolicy:
             decided_at_ms=host.now_ms,
             expires_at_ms=host.now_ms + self.config.decision_ttl_ms,
             used_semantic=used_semantic,
+            clear_transcript=clear_transcript,
         )
 
     def _complete(

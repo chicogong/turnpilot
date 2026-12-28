@@ -115,6 +115,25 @@ class HostState:
 
 
 @dataclass(frozen=True, slots=True)
+class NoiseVetoSignal:
+    """Asynchronous background-noise / non-target-speech verdict (e.g. SVAD)."""
+
+    ref: TurnRef
+    received_at_ms: int
+    is_background_noise: bool
+    confidence: float | None = None
+    source: str = "svad"
+
+    def __post_init__(self) -> None:
+        if self.received_at_ms < 0:
+            raise ValueError("received_at_ms must be non-negative")
+        if self.confidence is not None and not 0.0 <= self.confidence <= 1.0:
+            raise ValueError("confidence must be within [0, 1]")
+        if not self.source:
+            raise ValueError("source must be non-empty")
+
+
+@dataclass(frozen=True, slots=True)
 class Decision:
     ref: TurnRef
     kind: DirectiveKind
@@ -122,6 +141,7 @@ class Decision:
     decided_at_ms: int
     expires_at_ms: int
     used_semantic: bool = False
+    clear_transcript: bool = False
 
     def __post_init__(self) -> None:
         if self.decided_at_ms < 0 or self.expires_at_ms < self.decided_at_ms:
