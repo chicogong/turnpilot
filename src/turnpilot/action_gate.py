@@ -13,6 +13,7 @@ from turnpilot.models import (
     Decision,
     DirectiveKind,
     HostState,
+    NoiseVetoSignal,
     SemanticSignal,
     TranscriptSignal,
     TurnRef,
@@ -80,6 +81,8 @@ class ProvisionalActionGate:
         *,
         input_backlogged: bool = False,
         semantic_requested_at_ms: int | None = None,
+        noise_veto: NoiseVetoSignal | None = None,
+        await_noise_veto: bool = False,
     ) -> Decision:
         """Evaluate a snapshot without executing a directive."""
         if not host.session_active:
@@ -114,7 +117,18 @@ class ProvisionalActionGate:
         if not self._armed:
             return self._result(host, DirectiveKind.WAIT, "no_endpoint_candidate")
 
-        decision = self.policy.decide(host, acoustic, transcript, semantic)
+        decision = self.policy.decide(
+            host,
+            acoustic,
+            transcript,
+            semantic,
+            noise_veto=noise_veto,
+            await_noise_veto=await_noise_veto,
+        )
+        if decision.kind is DirectiveKind.IGNORE_USER_TURN and decision.clear_transcript:
+            self._emitted = True
+            self._armed = False
+            return decision
         pause = acoustic.pause_duration_ms
         if pause is None:
             self._armed = False
