@@ -22,7 +22,12 @@ __all__ = [
     "Decision",
     "DirectiveKind",
     "HostState",
+    "HysteresisConfig",
     "NoiseVetoSignal",
+    "OnsetGateOutput",
+    "OnsetMarkerProbabilities",
+    "OnsetWindowSlice",
+    "StreamingOnsetGate",
     "PolicyConfig",
     "SemanticSignal",
     "TranscriptSignal",
@@ -30,3 +35,11 @@ __all__ = [
     "TurnRef",
     "decision_is_current",
 ]
+
+from .onset_gate import (
+    HysteresisConfig,
+    OnsetGateOutput,
+    OnsetMarkerProbabilities,
+    OnsetWindowSlice,
+    StreamingOnsetGate,
+)
