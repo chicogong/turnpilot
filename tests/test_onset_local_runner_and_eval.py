@@ -231,3 +231,138 @@ def test_turn_suffix_isolation_drops_committed_prefix() -> None:
 
     assert _turn_suffix_text("您 好 我 姓 沛 我 想 查 天 气", "您 好 我 姓 沛") == "我 想 查 天 气"
     assert _turn_suffix_text("您 好 我们 想 买", "您 好 我") == "我们 想 买"
+
+
+def test_replay_onset_gate_stream_causal_clock_advances_with_inference_latency() -> None:
+    # Speech: 32..320ms (10 frames), then continuous silence: 352..1792ms.
+    # At t=512ms, pause_duration_ms reaches 192ms (first scoring frame for fast profile).
+    frames: list[AcousticPoint] = [AcousticPoint(t, 0.95, -20.0) for t in range(32, 320 + 1, 32)]
+    frames.extend(AcousticPoint(t, 0.05, -55.0) for t in range(352, 1792 + 1, 32))
+    asr_updates = {160: (1, "明天天气怎么样", False)}
+
+    class _FixedLatencyScorer:
+        def __init__(self, latency_ms: float) -> None:
+            self.latency_ms = latency_ms
+
+        def score_window(self, _window: Sequence[OnsetWindowSlice]) -> OnsetMarkerProbabilities:
+            return OnsetMarkerProbabilities(
+                complete_probability=0.92,
+                latency_ms=self.latency_ms,
+                model="fixed-latency",
+            )
+
+    # 1) 0ms latency: scored at 512ms, immediately ready -> commits at 512ms
+    tr_0, st_0 = replay_onset_gate_stream(
+        frames,
+        asr_updates,
+        _FixedLatencyScorer(0.0),
+        semantic_commit_probability=0.40,
+        min_pause_ms=192,
+        score_pause_ms=192,
+        baseline_pause_ms=640,
+        max_pause_ms=1200,
+    )
+    assert tr_0.endpoint_times_ms == (512,)
+    assert st_0["stale_results_discarded"] == 0
+
+    # 2) 32.45ms latency: scored at 512ms -> ready at 544.45ms -> next 32ms frame is 576ms
+    tr_32, st_32 = replay_onset_gate_stream(
+        frames,
+        asr_updates,
+        _FixedLatencyScorer(32.45),
+        semantic_commit_probability=0.40,
+        min_pause_ms=192,
+        score_pause_ms=192,
+        baseline_pause_ms=640,
+        max_pause_ms=1200,
+    )
+    assert tr_32.endpoint_times_ms == (576,)
+    assert st_32["stale_results_discarded"] == 0
+
+    # 3a) 1000ms latency with baseline_pause_ms=640: acoustic fallback commits at 960ms
+    #     (pause=640ms) before 512+1000=1512ms, and discards the stale in-flight score.
+    tr_1000_fb, st_1000_fb = replay_onset_gate_stream(
+        frames,
+        asr_updates,
+        _FixedLatencyScorer(1000.0),
+        semantic_commit_probability=0.40,
+        min_pause_ms=192,
+        score_pause_ms=192,
+        baseline_pause_ms=640,
+        max_pause_ms=1200,
+    )
+    assert tr_1000_fb.endpoint_times_ms == (960,)
+    assert st_1000_fb["stale_results_discarded"] == 1
+
+    # 3b) 1000ms latency with higher acoustic fallback: waits until 512+1000=1512ms -> frame 1536ms
+    tr_1000_wait, st_1000_wait = replay_onset_gate_stream(
+        frames,
+        asr_updates,
+        _FixedLatencyScorer(1000.0),
+        semantic_commit_probability=0.40,
+        min_pause_ms=192,
+        score_pause_ms=192,
+        baseline_pause_ms=1500,
+        max_pause_ms=1600,
+    )
+    assert tr_1000_wait.endpoint_times_ms == (1536,)
+    assert st_1000_wait["stale_results_discarded"] == 0
+
+
+def test_replay_onset_gate_stream_discards_stale_results_on_resume_and_asr_revision() -> None:
+    # Case A: speech resumes while 200ms inference launched at 512ms is still in flight
+    frames_resume: list[AcousticPoint] = (
+        [AcousticPoint(t, 0.95, -20.0) for t in range(32, 320 + 1, 32)]
+        + [AcousticPoint(t, 0.05, -55.0) for t in range(352, 576 + 1, 32)]
+        + [AcousticPoint(t, 0.95, -20.0) for t in range(608, 768 + 1, 32)]
+        + [AcousticPoint(t, 0.05, -55.0) for t in range(800, 896 + 1, 32)]
+    )
+
+    class _ResumeScorer:
+        def score_window(self, _window: Sequence[OnsetWindowSlice]) -> OnsetMarkerProbabilities:
+            return OnsetMarkerProbabilities(
+                complete_probability=0.95, latency_ms=200.0, model="slow"
+            )
+
+    tr_resume, st_resume = replay_onset_gate_stream(
+        frames_resume,
+        {160: (1, "因为我想", False)},
+        _ResumeScorer(),
+        semantic_commit_probability=0.40,
+        min_pause_ms=192,
+        score_pause_ms=192,
+        baseline_pause_ms=640,
+        max_pause_ms=1200,
+    )
+    assert tr_resume.endpoint_times_ms == ()
+    assert st_resume["stale_results_discarded"] == 1
+
+    # Case B: newer ASR revision arrives while rev=1 inference (latency 100ms) is in flight
+    frames_rev: list[AcousticPoint] = [
+        AcousticPoint(t, 0.95, -20.0) for t in range(32, 320 + 1, 32)
+    ]
+    frames_rev.extend(AcousticPoint(t, 0.05, -55.0) for t in range(352, 960 + 1, 32))
+
+    class _RevisionAwareScorer:
+        def score_window(self, window: Sequence[OnsetWindowSlice]) -> OnsetMarkerProbabilities:
+            rev = window[-1].transcript_revision
+            # rev=1 would commit (0.95) if not discarded; rev=2 holds (0.10)
+            return OnsetMarkerProbabilities(
+                complete_probability=0.95 if rev == 1 else 0.10,
+                latency_ms=100.0 if rev == 1 else 0.0,
+                model="rev-aware",
+            )
+
+    tr_rev, st_rev = replay_onset_gate_stream(
+        frames_rev,
+        {160: (1, "查天气", False), 576: (2, "查天气但是先等等", False)},
+        _RevisionAwareScorer(),
+        semantic_commit_probability=0.40,
+        min_pause_ms=192,
+        score_pause_ms=192,
+        baseline_pause_ms=640,
+        max_pause_ms=1200,
+    )
+    # Stale rev=1 score (ready at 612ms -> frame 640ms) is discarded; rev=2 holds until EOF
+    assert st_rev["stale_results_discarded"] == 1
+    assert tr_rev.endpoint_times_ms == ()

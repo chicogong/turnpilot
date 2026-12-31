@@ -28,6 +28,7 @@ import time
 import wave
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -148,14 +149,21 @@ def replay_onset_gate_stream(
     baseline_pause_ms: int = 640,
     max_pause_ms: int = 960,
     gate_config: AdaptiveGateConfig | None = None,
+    model_ready_delay_ms: float | None = None,
 ) -> tuple[AcousticEndpointTrace, dict[str, Any]]:
     """Run causal Silero + ASR observations through StreamingOnsetGate + TurnPolicy.
 
     Does NOT access future frames or labels. Isolates per-turn ASR text across
-    turn boundaries, issues at most one model forward per ``step_ms`` (or new ASR
-    revision) once ``pause_duration_ms >= score_pause_ms``, and delegates final
-    deadline arbitration to ``TurnPolicy``.
+    turn boundaries, issues at most one in-flight model forward per ``step_ms``
+    (or new ASR revision) once ``pause_duration_ms >= score_pause_ms``, advances
+    result availability by actual inference latency (or ``model_ready_delay_ms``)
+    rounded up to the next observed frame, discards stale in-flight results when
+    speech resumes / ASR revises / turn commits, and delegates final deadline
+    arbitration to ``TurnPolicy``.
     """
+    if model_ready_delay_ms is not None and model_ready_delay_ms < 0:
+        raise ValueError("model_ready_delay_ms must be non-negative")
+
     vad_gate = AdaptiveSpeechGate(gate_config)
     onset_gate = StreamingOnsetGate(
         HysteresisConfig(trigger_threshold=trigger_threshold, release_threshold=release_threshold)
@@ -179,6 +187,7 @@ def replay_onset_gate_stream(
     last_speech_slice_ms = -step_ms
     last_pause_score_ms = -step_ms
     last_scored_rev = -1
+    pending_score: tuple[float, int, OnsetWindowSlice, OnsetMarkerProbabilities] | None = None
 
     endpoints: list[int] = []
     active_frames: list[int] = []
@@ -188,6 +197,7 @@ def replay_onset_gate_stream(
     chatter_naive_prev = False
     hysteresis_fires = 0
     ignored_turns = 0
+    stale_results_discarded = 0
 
     for point in frames:
         if point.observed_at_ms in asr_updates_by_ms:
@@ -208,6 +218,9 @@ def replay_onset_gate_stream(
         )
         if acoustic.speech_active:
             active_frames.append(point.observed_at_ms)
+            if pending_score is not None:
+                pending_score = None
+                stale_results_discarded += 1
             chatter_naive_prev = False
             last_pause_score_ms = -step_ms
             last_semantic = None
@@ -234,12 +247,42 @@ def replay_onset_gate_stream(
 
         pause_ms = acoustic.pause_duration_ms
         if pause_ms is None:
+            if pending_score is not None:
+                pending_score = None
+                stale_results_discarded += 1
             continue
 
         rev_num = transcript.revision if transcript is not None else 0
         rev_text = transcript.text if transcript is not None else ""
+
+        # 1. Deliver any in-flight inference whose causal completion time has arrived.
+        matured_valid = False
+        if pending_score is not None and point.observed_at_ms >= pending_score[0]:
+            _, pending_gen, pending_slice, pending_probs = pending_score
+            pending_score = None
+            if (
+                pending_gen != generation
+                or transcript is None
+                or pending_slice.transcript_revision != rev_num
+            ):
+                stale_results_discarded += 1
+            else:
+                naive_on = pending_probs.complete_probability >= trigger_threshold
+                if naive_on and not chatter_naive_prev:
+                    chatter_naive_fires += 1
+                chatter_naive_prev = naive_on
+
+                gate_out = onset_gate.observe(ref, pending_slice, pending_probs)
+                if gate_out.fired:
+                    hysteresis_fires += 1
+                last_semantic = replace(gate_out.signal, received_at_ms=point.observed_at_ms)
+                matured_valid = True
+
+        # 2. Launch at most one in-flight local forward pass on pause cadence or new ASR revision.
         should_score = (
-            pause_ms >= score_pause_ms
+            not matured_valid
+            and pending_score is None
+            and pause_ms >= score_pause_ms
             and bool(rev_text.strip())
             and (point.observed_at_ms - last_pause_score_ms >= step_ms or rev_num > last_scored_rev)
         )
@@ -255,18 +298,27 @@ def replay_onset_gate_stream(
             probs = scorer.score_window(window_in)
             score_calls += 1
             latencies_ms.append(probs.latency_ms)
-
-            naive_on = probs.complete_probability >= trigger_threshold
-            if naive_on and not chatter_naive_prev:
-                chatter_naive_fires += 1
-            chatter_naive_prev = naive_on
-
-            gate_out = onset_gate.observe(ref, slice_obs, probs)
-            if gate_out.fired:
-                hysteresis_fires += 1
-            last_semantic = gate_out.signal
             last_pause_score_ms = point.observed_at_ms
             last_scored_rev = rev_num
+
+            ready_delay_ms = (
+                max(0.0, float(probs.latency_ms))
+                if model_ready_delay_ms is None
+                else float(model_ready_delay_ms)
+            )
+            ready_at_ms = point.observed_at_ms + ready_delay_ms
+            if ready_at_ms <= point.observed_at_ms:
+                naive_on = probs.complete_probability >= trigger_threshold
+                if naive_on and not chatter_naive_prev:
+                    chatter_naive_fires += 1
+                chatter_naive_prev = naive_on
+
+                gate_out = onset_gate.observe(ref, slice_obs, probs)
+                if gate_out.fired:
+                    hysteresis_fires += 1
+                last_semantic = replace(gate_out.signal, received_at_ms=point.observed_at_ms)
+            else:
+                pending_score = (ready_at_ms, generation, slice_obs, probs)
 
         host = HostState(ref, now_ms=point.observed_at_ms, session_active=True)
         decision = policy.decide(host, acoustic, transcript, last_semantic)
@@ -275,6 +327,9 @@ def replay_onset_gate_stream(
                 endpoints.append(point.observed_at_ms)
             else:
                 ignored_turns += 1
+            if pending_score is not None:
+                pending_score = None
+                stale_results_discarded += 1
             generation += 1
             ref = TurnRef("eval-stream", "channel", generation)
             committed_raw_hyp = last_raw_hyp
@@ -285,12 +340,16 @@ def replay_onset_gate_stream(
             chatter_naive_prev = False
             onset_gate.reset()
 
+    if pending_score is not None:
+        stale_results_discarded += 1
+
     stats = {
         "score_calls": score_calls,
         "latencies_ms": latencies_ms,
         "naive_fires": chatter_naive_fires,
         "hysteresis_fires": hysteresis_fires,
         "ignored_turns": ignored_turns,
+        "stale_results_discarded": stale_results_discarded,
     }
     return AcousticEndpointTrace(tuple(endpoints), tuple(active_frames)), stats
 
@@ -481,12 +540,18 @@ def evaluate_easyturn_real(
             targets.append(target)
             latencies.append(out.latency_ms)
             by_cat.setdefault(cat, []).append(out.complete_probability)
-        metrics = compute_binary_metrics(scores, targets, threshold=0.40)
+        metrics_0_40 = compute_binary_metrics(scores, targets, threshold=0.40)
+        metrics_0_80 = compute_binary_metrics(scores, targets, threshold=0.80)
         lat_sorted = sorted(latencies)
         return {
-            "metrics_at_0_40": metrics,
+            "metrics_at_0_40": metrics_0_40,
             "category_trigger_at_0_40": {
                 cat: f"{sum(v >= 0.40 for v in vals)}/{len(vals)}"
+                for cat, vals in sorted(by_cat.items())
+            },
+            "metrics_at_0_80": metrics_0_80,
+            "category_trigger_at_0_80": {
+                cat: f"{sum(v >= 0.80 for v in vals)}/{len(vals)}"
                 for cat, vals in sorted(by_cat.items())
             },
             "latency_p50_ms": round(lat_sorted[len(lat_sorted) // 2], 2),
@@ -508,6 +573,11 @@ def evaluate_easyturn_real(
         "evidence_level": "untouched_easyturn_real_held_out",
         "text_window_20plus20_jev_subset": {
             "selected_keys_sha256": sample_40_hash,
+            "threshold_comparison_note": (
+                "published_jev_reference uses threshold=0.80 (3/20 complete, 0/20 incomplete); "
+                "mlx_onset_0_5b reports both threshold=0.40 (hysteresis trigger) and 0.80 "
+                "so recall and incomplete false-trigger tradeoffs are directly comparable."
+            ),
             "published_jev_reference": {
                 "complete_ge_0_8": "3/20",
                 "incomplete_ge_0_8": "0/20",
